@@ -1,0 +1,141 @@
+"""podnoms-fingerprint's HTTP service, for podnoms-platform.
+
+    GET  /health                         -> {"ok": true}
+    GET  /library                        -> {"tracks": 2576, "libraries": [...]}
+    POST /identify {"path": "masters/<episode id>.mka"}
+                                         -> {"tracks": [...], "seconds": 53.1}
+    POST /tune {"path": ..., "startSeconds": 840, "engine": "panako" | "shazam"}
+                                         -> {"match": {...} | null}, or 503
+                                            {"error": "busy"} while Shazam limits us
+    POST /prints {"path": "track-id/<upload id>.tar.gz", "name": "House"}
+                                         -> 202 {"library": 3}, loading in the
+                                            background; 422 {"error": ...} if
+                                            the file's no good
+
+Every request but /health needs `Authorization: Bearer <FINGERPRINT_SECRET>`.
+Paths are inside MEDIA_DIR (the platform's media folder, mounted read-only):
+an episode's master or MP3, or a prints file the platform staged. One
+identification runs at a time.
+"""
+import hmac
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import catalog
+import prints
+from identify import identify
+from shazam import Busy
+from tune import tune_at
+
+SECRET = os.environ["FINGERPRINT_SECRET"]
+MEDIA_DIR = os.environ.get("MEDIA_DIR", "/media")
+PORT = int(os.environ.get("PORT", "8080"))
+# An episode's master or MP3, by its ID: nothing else in the media folder.
+ALLOWED = re.compile(r"^(masters/[\w-]+\.mka|audio/[\w-]+\.mp3)$")
+# A prints file the platform staged for loading.
+PRINTS_ALLOWED = re.compile(r"^track-id/[\w-]+\.tar\.gz$")
+ENGINES = ("panako", "shazam")
+busy = threading.Lock()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        if self.path == "/health":
+            return self.reply(200, {"ok": True})
+        if self.path == "/library":
+            if not self.authorised():
+                return self.reply(401, {"error": "unauthorised"})
+            return self.reply(200, catalog.summary())
+        self.reply(404, {"error": "not found"})
+
+    def authorised(self):
+        auth = self.headers.get("Authorization", "")
+        return hmac.compare_digest(auth.encode(), f"Bearer {SECRET}".encode())
+
+    def do_POST(self):
+        if not self.authorised():
+            return self.reply(401, {"error": "unauthorised"})
+        if self.path not in ("/identify", "/tune", "/prints"):
+            return self.reply(404, {"error": "not found"})
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+        except ValueError:
+            return self.reply(400, {"error": "invalid JSON"})
+        if not isinstance(body, dict):
+            return self.reply(400, {"error": "invalid JSON"})
+        relative = body.get("path")
+        if self.path == "/prints":
+            return self.load_prints(relative, body.get("name"))
+        if not isinstance(relative, str) or not ALLOWED.match(relative):
+            return self.reply(400, {"error": "path must be masters/<id>.mka or audio/<id>.mp3"})
+        path = os.path.join(MEDIA_DIR, relative)
+        if not os.path.isfile(path):
+            return self.reply(404, {"error": "no such file"})
+        if self.path == "/tune":
+            start = body.get("startSeconds")
+            engine = body.get("engine", "panako")
+            if not isinstance(start, (int, float)) or start < 0:
+                return self.reply(400, {"error": "startSeconds must be a number of seconds"})
+            if engine not in ENGINES:
+                return self.reply(400, {"error": f"engine must be one of {', '.join(ENGINES)}"})
+            try:
+                match, heard = tune_at(engine, path, start)
+                print(f"tune {engine} {relative} @{start:.1f}s -> {match and (match['artist'], match['title'])} {heard}", flush=True)
+                return self.reply(200, {"match": match})
+            except Busy:
+                print(f"tune {engine} {relative} @{start:.1f}s -> rate limited", flush=True)
+                return self.reply(503, {"error": "busy"})
+            except subprocess.SubprocessError:
+                return self.reply(500, {"error": "couldn't cut the clip"})
+            except Exception as error:  # Shazam's side: refused, changed, unreachable
+                return self.reply(502, {"error": f"Shazam failed: {error}"})
+        with busy:
+            started = time.monotonic()
+            try:
+                tracks = identify(path)
+            except subprocess.TimeoutExpired:
+                return self.reply(504, {"error": "identification took too long"})
+            except subprocess.CalledProcessError as error:
+                return self.reply(500, {"error": "panako failed", "detail": (error.stderr or "")[-500:]})
+        self.reply(200, {"tracks": tracks, "seconds": round(time.monotonic() - started, 1)})
+
+    def load_prints(self, relative, name):
+        if not isinstance(relative, str) or not PRINTS_ALLOWED.match(relative):
+            return self.reply(400, {"error": "path must be track-id/<id>.tar.gz"})
+        if not isinstance(name, str) or not name.strip() or len(name) > 200:
+            return self.reply(400, {"error": "name must be a short description"})
+        path = os.path.join(MEDIA_DIR, relative)
+        if not os.path.isfile(path):
+            return self.reply(404, {"error": "no such file"})
+        try:
+            library = prints.load(path, name.strip())
+        except prints.PrintsError as error:
+            return self.reply(422, {"error": str(error)})
+        print(f"prints {relative} -> library {library}", flush=True)
+        self.reply(202, {"library": library})
+
+    def log_message(self, format, *args):
+        print(f"{self.address_string()} {format % args}", flush=True)
+
+
+def serve():
+    catalog.fail_unfinished()
+    print(f"podnoms-fingerprint listening on :{PORT}", flush=True)
+    ThreadingHTTPServer(("", PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    serve()

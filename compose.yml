@@ -1,0 +1,26 @@
+# The service, for local development against podnoms-platform's media folder
+# and the index the spike built (spike/work/dbs). Paths come from .env.
+services:
+  fingerprint:
+    image: podnoms-fingerprint
+    build: .
+    command: serve
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      FINGERPRINT_SECRET: ${FINGERPRINT_SECRET:?set FINGERPRINT_SECRET in .env}
+      MEDIA_DIR: /media
+      PANAKO_DB_DIR: /data/dbs
+      PRINTS_DIR: /data/prints
+      CATALOG_PATH: /data/catalog.sqlite3
+    ports:
+      - "127.0.0.1:8090:8080"
+    volumes:
+      # Uploaded prints and the catalog of their tracks.
+      - ./data:/data
+      # The index (inside ./data in production; the spike's here).
+      - ./spike/work/dbs:/data/dbs
+      # The service's code, so changes need only a restart while developing.
+      - ./server:/app/server:ro
+      - ${LIBRARY_DIR:-./library}:/library:ro
+      - ${PLATFORM_MEDIA_DIR:-../podnoms-platform/media}:/media:ro
+    restart: unless-stopped
