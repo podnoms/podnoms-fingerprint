@@ -15,6 +15,22 @@ One image, two jobs (`server/cli.py` is its entrypoint):
   machine and writes a prints file of fingerprints and tags only, never audio
   or file names, for an admin to upload on the platform's admin page (Tune ID tab).
 
+## Making a prints file
+
+The image is published as `ghcr.io/fergalmoran/podnoms-fingerprint`:
+
+```sh
+docker pull ghcr.io/fergalmoran/podnoms-fingerprint
+docker run --rm --user "$(id -u):$(id -g)" \
+  -v "/path/to/music:/music:ro" -v "$PWD:/out" \
+  ghcr.io/fergalmoran/podnoms-fingerprint prints /music
+```
+
+Writes `podnoms-prints.tar.gz` (around 140 KB a track) and keeps each track's
+prints in `.podnoms-prints/` beside it, so a second run only fingerprints new
+files. `--processes N` sets how many files are fingerprinted at once (default:
+all cores but two). The format is described in `server/prints.py`.
+
 ## Building
 
 ```sh
@@ -22,18 +38,7 @@ git clone --depth 1 https://github.com/JorenSix/Panako.git vendor/panako   # not
 docker build -t podnoms-fingerprint .
 ```
 
-## Making a prints file
-
-```sh
-docker run --rm --user "$(id -u):$(id -g)" \
-  -v "/path/to/music:/music:ro" -v "$PWD:/out" \
-  podnoms-fingerprint prints /music
-```
-
-Writes `podnoms-prints.tar.gz` (around 140 KB a track) and keeps each track's
-prints in `.podnoms-prints/` beside it, so a second run only fingerprints new
-files. `--processes N` sets how many files are fingerprinted at once (default:
-all cores but two). The format is described in `server/prints.py`.
+`compose.yml` and the spike's scripts use the local `podnoms-fingerprint` build.
 
 ## The service
 

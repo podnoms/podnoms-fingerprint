@@ -4,6 +4,9 @@
     GET  /library                        -> {"tracks": 2576, "libraries": [...]}
     POST /identify {"path": "masters/<episode id>.mka"}
                                          -> {"tracks": [...], "seconds": 53.1}
+         with "stream": true            -> lines of JSON as it goes: {"at": 120.0}
+                                            (seconds into the mix so far), then
+                                            the result above or {"error": ...}
     POST /tune {"path": ..., "startSeconds": 840, "engine": "panako" | "shazam"}
                                          -> {"match": {...} | null}, or 503
                                             {"error": "busy"} while Shazam limits us
@@ -102,6 +105,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(500, {"error": "couldn't cut the clip"})
             except Exception as error:  # Shazam's side: refused, changed, unreachable
                 return self.reply(502, {"error": f"Shazam failed: {error}"})
+        if body.get("stream") is True:
+            return self.identify_streaming(path)
         with busy:
             started = time.monotonic()
             try:
@@ -111,6 +116,39 @@ class Handler(BaseHTTPRequestHandler):
             except subprocess.CalledProcessError as error:
                 return self.reply(500, {"error": "panako failed", "detail": (error.stderr or "")[-500:]})
         self.reply(200, {"tracks": tracks, "seconds": round(time.monotonic() - started, 1)})
+
+    def identify_streaming(self, path):
+        """/identify, answered a line of JSON at a time: how far it has got
+        (at most every 2 s), then the tracks, or why it failed. The response
+        ends when the connection closes."""
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.close_connection = True
+
+        def send(line):
+            self.wfile.write(json.dumps(line).encode() + b"\n")
+            self.wfile.flush()
+
+        last = 0.0
+
+        def progress(seconds):
+            nonlocal last
+            if time.monotonic() - last >= 2:
+                last = time.monotonic()
+                send({"at": seconds})
+
+        send({"at": 0})
+        with busy:
+            started = time.monotonic()
+            try:
+                tracks = identify(path, on_progress=progress)
+            except subprocess.TimeoutExpired:
+                return send({"error": "identification took too long"})
+            except subprocess.CalledProcessError as error:
+                return send({"error": "panako failed", "detail": (error.stderr or "")[-500:]})
+        send({"tracks": tracks, "seconds": round(time.monotonic() - started, 1)})
 
     def load_prints(self, relative, name):
         if not isinstance(relative, str) or not PRINTS_ALLOWED.match(relative):

@@ -15,6 +15,7 @@ Two of Panako's quirks are worked round here:
 import os
 import subprocess
 import tempfile
+import threading
 
 DB_DIR = os.environ.get("PANAKO_DB_DIR", "/data/dbs")
 LMDB_FOLDER = f"{DB_DIR}/panako_db"
@@ -70,13 +71,30 @@ def query(path: str, timeout: int = 120):
     return sorted(parse_results(result.stdout), key=lambda m: -m["score"])
 
 
-def monitor(path: str, timeout: int = 900) -> str:
-    """Panako's matches for each 25 s of `path`, overlapping by 5 s."""
-    result = subprocess.run(
-        command("monitor", path, AVAILABLE_PROCESSORS=THREADS, PANAKO_LMDB_FOLDER=LMDB_FOLDER, PANAKO_CACHE_FOLDER=CACHE_FOLDER),
-        capture_output=True, text=True, timeout=timeout, check=True, stdin=subprocess.DEVNULL,
-    )
-    return result.stdout
+def monitor(path: str, timeout: int = 900):
+    """Panako's matches for each 25 s of `path`, overlapping by 5 s: yields its
+    output a line at a time, as it gets through the chunks in order."""
+    # Panako logs plenty: a file, as a pipe left unread would fill and stall it.
+    with tempfile.TemporaryFile("w+") as log:
+        process = subprocess.Popen(
+            command("monitor", path, AVAILABLE_PROCESSORS=THREADS, PANAKO_LMDB_FOLDER=LMDB_FOLDER, PANAKO_CACHE_FOLDER=CACHE_FOLDER),
+            stdout=subprocess.PIPE, stderr=log, stdin=subprocess.DEVNULL, text=True,
+        )
+        timer = threading.Timer(timeout, process.kill)
+        timer.start()
+        try:
+            for line in process.stdout:
+                yield line.rstrip("\n")
+            if process.wait() != 0:
+                if not timer.is_alive():
+                    raise subprocess.TimeoutExpired("panako monitor", timeout)
+                log.seek(0)
+                raise subprocess.CalledProcessError(process.returncode, "panako monitor", stderr=log.read()[-2000:])
+        finally:
+            timer.cancel()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
 
 
 def store(paths: list[str], scratch: str, timeout: int, **settings: object):
