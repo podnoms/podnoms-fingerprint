@@ -189,6 +189,43 @@ def remove_library(library_id: int, candidates: list[int]) -> list[int]:
         return gone
 
 
+def has_library(library_id: int) -> bool:
+    """Whether there's such a library, not being removed."""
+    with connect() as db:
+        row = db.execute("SELECT state FROM library WHERE id = ?", (library_id,)).fetchone()
+    return bool(row) and row["state"] != "removing"
+
+
+def in_other_library(track_id: int, library_id: int | None) -> bool:
+    """Whether a library other than this one has the track."""
+    with connect() as db:
+        return db.execute(
+            "SELECT 1 FROM library_track WHERE track_id = ? AND library_id IS NOT ?", (track_id, library_id)
+        ).fetchone() is not None
+
+
+def remove_tracks(library_id: int, ids: list[int]) -> list[int]:
+    """Takes `ids` out of the library, and forgets those no other library has
+    (taken out of the index); returns those. The rest keep their tags, now
+    another library's."""
+    with _lock, connect() as db:
+        gone = []
+        for track_id in ids:
+            if not db.execute(
+                "DELETE FROM library_track WHERE library_id = ? AND track_id = ?", (library_id, track_id)
+            ).rowcount:
+                continue
+            other = db.execute("SELECT min(library_id) FROM library_track WHERE track_id = ?", (track_id,)).fetchone()[0]
+            if other is None:
+                db.execute("DELETE FROM track WHERE id = ?", (track_id,))
+                gone.append(track_id)
+            else:
+                db.execute("UPDATE track SET library_id = ? WHERE id = ? AND library_id = ?", (other, track_id, library_id))
+        count = db.execute("SELECT count(*) FROM library_track WHERE library_id = ?", (library_id,)).fetchone()[0]
+        db.execute("UPDATE library SET tracks = ?, stored = min(stored, ?) WHERE id = ?", (count, count, library_id))
+        return gone
+
+
 def summary():
     with connect() as db:
         tracks = db.execute("SELECT count(*) FROM track").fetchone()[0]

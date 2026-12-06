@@ -22,6 +22,17 @@
                                             3, added to that library instead.
     POST /prints/known {"ids": [...]}    -> {"known": [...]}: which of up to
                                             2000 track IDs the index has
+    POST /prints/clip {"path": "masters/<episode id>.mka", "startSeconds": 507,
+         "endSeconds": 1666, "artist": ..., "title": ..., "name": "From tracklists"}
+                                         -> {"library": 4, "track": 123}: that
+                                            stretch of the episode printed and
+                                            added (see clips.py), in a new library
+                                            or with "library": 4 that one; 410 if
+                                            that library's gone, 422 if it can't be
+    DELETE /prints/<library id>/<track id>
+                                         -> 202, the track leaving the library
+                                            (and the index, unless another
+                                            library has it) in the background; 404
     DELETE /prints/<library id>          -> 202, its tracks no other library has
                                             leaving the index in the background
                                             (state "removing" meanwhile); 404
@@ -42,9 +53,11 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import catalog
+import clips
 import prints
 from identify import identify
 from shazam import Busy
+from tags import describe_tags
 from tune import tune_at
 
 SECRET = os.environ["FINGERPRINT_SECRET"]
@@ -125,6 +138,13 @@ class Handler(BaseHTTPRequestHandler):
     def do_DELETE(self):
         if not self.authorised():
             return self.reply(401, {"error": "unauthorised"})
+        track = re.fullmatch(r"/prints/(\d{1,10})/(\d{1,10})", self.path)
+        if track:
+            library, track_id = int(track.group(1)), int(track.group(2))
+            if not prints.remove_tracks(library, [track_id]):
+                return self.reply(404, {"error": "no such library"})
+            print(f"removing track {track_id} of library {library}", flush=True)
+            return self.reply(202, {"removing": track_id})
         match = re.fullmatch(r"/prints/(\d{1,10})", self.path)
         if not match:
             return self.reply(404, {"error": "not found"})
@@ -140,7 +160,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorised():
             return self.reply(401, {"error": "unauthorised"})
-        if self.path not in ("/identify", "/tune", "/prints", "/prints/known"):
+        if self.path not in ("/identify", "/tune", "/prints", "/prints/known", "/prints/clip"):
             return self.reply(404, {"error": "not found"})
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
@@ -156,6 +176,8 @@ class Handler(BaseHTTPRequestHandler):
         relative = body.get("path")
         if self.path == "/prints":
             return self.load_prints(relative, body.get("name"), body.get("library"))
+        if self.path == "/prints/clip":
+            return self.add_clip(relative, body)
         if not isinstance(relative, str) or not ALLOWED.match(relative):
             return self.reply(400, {"error": "path must be masters/<id>.mka or audio/<id>.mp3"})
         path = os.path.join(MEDIA_DIR, relative)
@@ -240,6 +262,37 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(422, {"error": str(error)})
         print(f"prints {relative} -> library {library}", flush=True)
         self.reply(202, {"library": library})
+
+    def add_clip(self, relative, body):
+        start, end = body.get("startSeconds"), body.get("endSeconds")
+        artist, title = body.get("artist"), body.get("title")
+        name, library = body.get("name"), body.get("library")
+        if not isinstance(relative, str) or not ALLOWED.match(relative):
+            return self.reply(400, {"error": "path must be masters/<id>.mka or audio/<id>.mp3"})
+        if not all(isinstance(t, (int, float)) and 0 <= t < 48 * 3600 for t in (start, end)) or end <= start:
+            return self.reply(400, {"error": "startSeconds and endSeconds must be seconds, ending after it starts"})
+        if not isinstance(title, str) or not title.strip() or len(title) > 500:
+            return self.reply(400, {"error": "title must be the track's title"})
+        if artist is not None and (not isinstance(artist, str) or len(artist) > 500):
+            return self.reply(400, {"error": "artist must be the track's artist"})
+        if not isinstance(name, str) or not name.strip() or len(name) > 200:
+            return self.reply(400, {"error": "name must be a short description"})
+        if library is not None and (not isinstance(library, int) or library <= 0):
+            return self.reply(400, {"error": "library must be a library's ID"})
+        path = os.path.join(MEDIA_DIR, relative)
+        if not os.path.isfile(path):
+            return self.reply(404, {"error": "no such file"})
+        artist, title, _ = describe_tags((artist or "").strip() or None, title.strip(), None)
+        try:
+            library, track_id = clips.add(path, relative, start, end, artist, title, name.strip(), library)
+        except prints.LibraryGone as error:
+            return self.reply(410, {"error": str(error)})
+        except prints.PrintsError as error:
+            return self.reply(422, {"error": str(error)})
+        except subprocess.SubprocessError:
+            return self.reply(500, {"error": "couldn't fingerprint the clip"})
+        print(f"clip {relative} {start:g}-{end:g}s -> track {track_id} in library {library}", flush=True)
+        self.reply(200, {"library": library, "track": track_id})
 
     def log_message(self, format, *args):
         print(f"{self.address_string()} {format % args}", flush=True)

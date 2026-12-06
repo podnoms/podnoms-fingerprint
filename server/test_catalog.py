@@ -9,6 +9,7 @@ import unittest
 os.environ.setdefault("CATALOG_PATH", os.path.join(tempfile.mkdtemp(), "catalog.sqlite3"))
 
 import catalog  # noqa: E402
+import clips  # noqa: E402
 import prints  # noqa: E402
 
 
@@ -75,6 +76,27 @@ class CatalogTest(unittest.TestCase):
         )
         db.close()
         self.assertEqual(catalog.only_in(1), [10, 11])
+
+
+    def test_single_tracks_leave_a_library(self):
+        clips_library = catalog.add_library("From tracklists", [track(1), track(2, "Clip")])
+        catalog.add_library("theirs", [track(2, "Theirs")])
+        self.assertTrue(catalog.has_library(clips_library))
+        self.assertTrue(catalog.in_other_library(2, clips_library))
+        self.assertFalse(catalog.in_other_library(1, clips_library))
+        self.assertTrue(catalog.in_other_library(1, None))
+        self.assertEqual(catalog.remove_tracks(clips_library, [1, 2, 3]), [1])
+        self.assertEqual(catalog.known([1, 2]), [2])
+        mine = next(row for row in catalog.summary()["libraries"] if row["id"] == clips_library)
+        self.assertEqual(mine["tracks"], 0)
+
+
+class ClipTest(unittest.TestCase):
+    def test_a_clip_keeps_its_id(self):
+        first = clips.clip_id("masters/a.mka", 507, 1666)
+        self.assertEqual(first, clips.clip_id("masters/a.mka", 507.0, 1666))
+        self.assertNotEqual(first, clips.clip_id("masters/a.mka", 508, 1666))
+        self.assertTrue(0 < first <= prints.MAX_ID)
 
 
 class ManifestTest(unittest.TestCase):

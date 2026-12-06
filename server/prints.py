@@ -48,6 +48,10 @@ class PrintsError(Exception):
     """Something wrong with an uploaded prints file, said for the admin."""
 
 
+class LibraryGone(PrintsError):
+    """The library prints were to be added to has been removed."""
+
+
 # ---- Making prints (the `prints` command) ----
 
 
@@ -237,14 +241,20 @@ def load(archive_path: str, name: str, library_id: int | None = None):
     staging = tempfile.mkdtemp(prefix=".upload-", dir=PRINTS_DIR)
     try:
         tracks = unpack(archive_path, staging)
-        for t in tracks:
-            os.replace(os.path.join(staging, f"{t['id']}.tdb"), os.path.join(PRINTS_DIR, f"{t['id']}.tdb"))
+        return keep(staging, tracks, name, library_id)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
+
+
+def keep(staging: str, tracks: list[dict], name: str, library_id: int | None) -> int:
+    """Moves the tracks' prints from `staging` into PRINTS_DIR, records them in
+    the library and adds them to the index in the background."""
+    for t in tracks:
+        os.replace(os.path.join(staging, f"{t['id']}.tdb"), os.path.join(PRINTS_DIR, f"{t['id']}.tdb"))
     try:
         library_id = catalog.add_library(name, tracks, library_id)
     except catalog.NoSuchLibrary:
-        raise PrintsError("That library has been removed") from None
+        raise LibraryGone("That library has been removed") from None
     with _pending_lock:
         _pending[library_id] = _pending.get(library_id, 0) + 1
     threading.Thread(target=store, args=(library_id, [t["id"] for t in tracks]), daemon=True).start()
@@ -278,6 +288,9 @@ def store(library_id: int, ids: list[int]):
     """Adds the prints to Panako's index, one upload (or removal) at a time.
     Tracks it already has are skipped, and count as stored."""
     with _loading:
+        # Any taken out of the catalog while this waited (a clip removed
+        # straight after it was added) stay out of the index.
+        ids = catalog.known(ids)
         stored = 0
 
         def counted():
@@ -329,6 +342,37 @@ def _remove(library_id: int):
             print(f"removed library {library_id}: {len(gone)} tracks out of the index", flush=True)
         except Exception as error:  # noqa: BLE001 - left marked for another go
             print(f"removing library {library_id} failed: {error}", flush=True)
+            catalog.update_library(library_id, error=str(error)[:500])
+
+
+def remove_tracks(library_id: int, ids: list[int]) -> bool:
+    """Starts taking some of a library's tracks out of the index, those no other
+    library has; False if there's no such library."""
+    if not catalog.has_library(library_id):
+        return False
+    threading.Thread(target=_remove_tracks, args=(library_id, ids), daemon=True).start()
+    return True
+
+
+def _remove_tracks(library_id: int, ids: list[int]):
+    with _loading:
+        try:
+            wanted = set(ids)
+            candidates = [track_id for track_id in catalog.only_in(library_id) if track_id in wanted]
+            if candidates:
+                _index(panako.delete, candidates, DELETED_LINE)
+            gone = catalog.remove_tracks(library_id, ids)
+            kept = sorted(set(candidates) - set(gone))
+            if kept:
+                _index(panako.store, kept, STORED_LINE)
+            for track_id in gone:
+                try:
+                    os.remove(os.path.join(PRINTS_DIR, f"{track_id}.tdb"))
+                except FileNotFoundError:
+                    pass
+            print(f"removed {len(gone)} tracks of library {library_id} from the index", flush=True)
+        except Exception as error:  # noqa: BLE001 - recorded for the admin
+            print(f"removing tracks of library {library_id} failed: {error}", flush=True)
             catalog.update_library(library_id, error=str(error)[:500])
 
 
