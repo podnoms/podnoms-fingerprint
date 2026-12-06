@@ -1,4 +1,4 @@
-"""Running Panako (vendor/panako, built into the image) with the settings
+"""Running Panako (built into the image) with the settings
 everything here shares: its tempo-robust strategy, which matches tracks a DJ
 has sped up or slowed down, and where its index lives.
 
@@ -99,16 +99,26 @@ def monitor(path: str, timeout: int = 900):
 
 def store(paths: list[str], scratch: str, timeout: int, **settings: object):
     """Stores `paths` with one thread, yielding each line Panako reports."""
+    return _each_listed("store", paths, scratch, timeout, **settings)
+
+
+def delete(paths: list[str], scratch: str, timeout: int, **settings: object):
+    """Deletes `paths` from the index (needs patches/panako-delete.patch),
+    yielding each line Panako reports."""
+    return _each_listed("delete", paths, scratch, timeout, **settings)
+
+
+def _each_listed(name: str, paths: list[str], scratch: str, timeout: int, **settings: object):
     listed = file_list(paths, scratch)
     process = subprocess.Popen(
-        command("store", listed, AVAILABLE_PROCESSORS=1, **settings),
+        command(name, listed, AVAILABLE_PROCESSORS=1, **settings),
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, text=True,
     )
     try:
         for line in process.stdout:
             yield line.rstrip("\n")
         if process.wait(timeout=timeout) != 0:
-            raise subprocess.CalledProcessError(process.returncode, "panako store")
+            raise subprocess.CalledProcessError(process.returncode, f"panako {name}")
     finally:
         if process.poll() is None:
             process.kill()

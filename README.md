@@ -34,11 +34,12 @@ all cores but two). The format is described in `server/prints.py`.
 ## Building
 
 ```sh
-git clone --depth 1 https://github.com/JorenSix/Panako.git vendor/panako   # not committed
 docker build -t podnoms-fingerprint .
 ```
 
+The build fetches Panako at the commit `patches/` apply to (`PANAKO_COMMIT`).
 `compose.yml` and the spike's scripts use the local `podnoms-fingerprint` build.
+Pushing a `v*` tag publishes `ghcr.io/podnoms/podnoms-fingerprint`.
 
 ## The service
 

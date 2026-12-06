@@ -1,0 +1,16 @@
+{
+  "name": "podnoms-fingerprint-web",
+  "private": true,
+  "type": "module",
+  "license": "AGPL-3.0-or-later",
+  "scripts": {
+    "build": "./build.sh",
+    "bundle": "bun build src/worker.ts --outdir dist --entry-naming [name].[ext] --target browser --format esm --minify --sourcemap=linked",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.9.0"
+  }
+}

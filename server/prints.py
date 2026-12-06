@@ -27,7 +27,7 @@ import time
 
 import catalog
 import panako
-from tags import tags
+from tags import describe_tags, tags
 
 FORMAT = "podnoms-prints"
 VERSION = 1
@@ -165,11 +165,13 @@ def read_manifest(data: bytes):
         if not isinstance(t, dict) or not isinstance(t.get("id"), int) or not 0 < t["id"] <= MAX_ID:
             raise PrintsError("A track in the manifest has no valid ID")
         duration = t.get("duration")
+        # Cleaned here, whatever made the file (the browser sends tags as read).
+        artist, title, label = describe_tags(text(t.get("artist")), text(t.get("title"), required=True), text(t.get("label")))
         tracks[t["id"]] = {
             "id": t["id"],
-            "artist": text(t.get("artist")),
-            "title": text(t.get("title"), required=True),
-            "label": text(t.get("label")),
+            "artist": artist,
+            "title": title,
+            "label": label,
             "duration": float(duration) if isinstance(duration, (int, float)) else None,
         }
     return tracks
@@ -226,10 +228,11 @@ def unpack(archive_path: str, staging: str):
     return tracks
 
 
-def load(archive_path: str, name: str):
+def load(archive_path: str, name: str, library_id: int | None = None):
     """Checks the prints file and keeps its prints, then adds them to the index
-    in the background (see catalog.summary for how it's going). Returns the
-    upload's ID in the catalog."""
+    in the background (see catalog.summary for how it's going). With
+    `library_id` they're added to that library (a DJ's batches all go to
+    theirs). Returns the library's ID in the catalog."""
     os.makedirs(PRINTS_DIR, exist_ok=True)
     staging = tempfile.mkdtemp(prefix=".upload-", dir=PRINTS_DIR)
     try:
@@ -238,26 +241,98 @@ def load(archive_path: str, name: str):
             os.replace(os.path.join(staging, f"{t['id']}.tdb"), os.path.join(PRINTS_DIR, f"{t['id']}.tdb"))
     finally:
         shutil.rmtree(staging, ignore_errors=True)
-    library_id = catalog.add_library(name, tracks)
+    try:
+        library_id = catalog.add_library(name, tracks, library_id)
+    except catalog.NoSuchLibrary:
+        raise PrintsError("That library has been removed") from None
+    with _pending_lock:
+        _pending[library_id] = _pending.get(library_id, 0) + 1
     threading.Thread(target=store, args=(library_id, [t["id"] for t in tracks]), daemon=True).start()
     return library_id
 
 
+# Stores queued or running per library, so it's only ready once all are done.
+_pending: dict[int, int] = {}
+_pending_lock = threading.Lock()
+
+STORED_LINE = re.compile(r"^\d+; \d+; ")
+DELETED_LINE = re.compile(r"^\d+/\d+;(?!.*skipped)", re.I)
+
+
+def _index(run, ids: list[int], line: re.Pattern, on_line=lambda: None) -> int:
+    """Runs Panako's store or delete over the prints of `ids`; how many it did."""
+    with tempfile.TemporaryDirectory(dir=PRINTS_DIR, prefix=".index-") as scratch:
+        done = 0
+        for text_line in run(
+            [os.path.join(PRINTS_DIR, f"{track_id}.tdb") for track_id in ids], scratch, 6 * 3600,
+            PANAKO_LMDB_FOLDER=panako.LMDB_FOLDER, PANAKO_CACHE_FOLDER=PRINTS_DIR,
+            PANAKO_USE_CACHED_PRINTS="TRUE", PANAKO_CACHE_TO_FILE="FALSE",
+        ):
+            if line.match(text_line):
+                done += 1
+                on_line()
+        return done
+
+
 def store(library_id: int, ids: list[int]):
-    """Adds the prints to Panako's index, one upload at a time."""
-    with _loading, tempfile.TemporaryDirectory(dir=PRINTS_DIR, prefix=".store-") as scratch:
+    """Adds the prints to Panako's index, one upload (or removal) at a time.
+    Tracks it already has are skipped, and count as stored."""
+    with _loading:
         stored = 0
+
+        def counted():
+            nonlocal stored
+            stored += 1
+            if stored % 50 == 0:
+                catalog.add_stored(library_id, 50)
+
+        failed = None
         try:
-            lines = panako.store(
-                [os.path.join(PRINTS_DIR, f"{track_id}.tdb") for track_id in ids], scratch, 6 * 3600,
-                PANAKO_LMDB_FOLDER=panako.LMDB_FOLDER, PANAKO_CACHE_FOLDER=PRINTS_DIR,
-                PANAKO_USE_CACHED_PRINTS="TRUE", PANAKO_CACHE_TO_FILE="FALSE",
-            )
-            for line in lines:
-                if re.match(r"^\d+; \d+; ", line):
-                    stored += 1
-                    if stored % 50 == 0:
-                        catalog.update_library(library_id, stored=stored)
-            catalog.update_library(library_id, stored=stored, state="ready")
+            _index(panako.store, ids, STORED_LINE, counted)
         except Exception as error:  # noqa: BLE001 - recorded for the admin
-            catalog.update_library(library_id, stored=stored, state="failed", error=str(error)[:500])
+            failed = str(error)[:500]
+        catalog.add_stored(library_id, stored % 50)
+        with _pending_lock:
+            _pending[library_id] -= 1
+            last = _pending[library_id] == 0
+            if last:
+                del _pending[library_id]
+        if failed or last:
+            catalog.finish_loading(library_id, failed)
+
+
+def remove(library_id: int) -> bool:
+    """Starts taking a library out of the index; False if there's no such library."""
+    if not catalog.start_removing(library_id):
+        return False
+    threading.Thread(target=_remove, args=(library_id,), daemon=True).start()
+    return True
+
+
+def _remove(library_id: int):
+    """Deletes the library's tracks that no other library has from the index,
+    then forgets them; any another library sent meanwhile are stored again."""
+    with _loading:
+        try:
+            candidates = catalog.only_in(library_id)
+            if candidates:
+                _index(panako.delete, candidates, DELETED_LINE)
+            gone = catalog.remove_library(library_id, candidates)
+            kept = sorted(set(candidates) - set(gone))
+            if kept:
+                _index(panako.store, kept, STORED_LINE)
+            for track_id in gone:
+                try:
+                    os.remove(os.path.join(PRINTS_DIR, f"{track_id}.tdb"))
+                except FileNotFoundError:
+                    pass
+            print(f"removed library {library_id}: {len(gone)} tracks out of the index", flush=True)
+        except Exception as error:  # noqa: BLE001 - left marked for another go
+            print(f"removing library {library_id} failed: {error}", flush=True)
+            catalog.update_library(library_id, error=str(error)[:500])
+
+
+def resume_removals():
+    """Removals the service stopped in the middle of, started again."""
+    for library_id in catalog.removing():
+        threading.Thread(target=_remove, args=(library_id,), daemon=True).start()

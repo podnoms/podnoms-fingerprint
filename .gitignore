@@ -3,3 +3,7 @@ spike/work/
 .env
 data/
 __pycache__/
+spike/browser/work/
+spike/browser/build/
+spike/browser/vendor/
+spike/browser/decoder/ffmpeg-build/

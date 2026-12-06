@@ -1,0 +1,10 @@
+.git
+.env
+data/
+spike/
+web/.cache/
+web/node_modules/
+web/dist/
+web/test/fixtures/
+**/__pycache__/
+vendor/

@@ -1,0 +1,35 @@
+diff --git a/src/main/java/be/panako/cli/Delete.java b/src/main/java/be/panako/cli/Delete.java
+index 00df610..5a96421 100644
+--- a/src/main/java/be/panako/cli/Delete.java
++++ b/src/main/java/be/panako/cli/Delete.java
+@@ -124,7 +124,7 @@ public class Delete extends Application {
+ 			hasResource =  strategy.hasResource(file.getAbsolutePath());
+ 
+ 			String message=null;
+-			if(hasResource){
++			if(!hasResource){
+ 				message = String.format("%d/%d;%s;%s;%s",taskID,totalTasks,file.getName(),StopWatch.toTime("", 0),"Deletion skipped: resource not in the key value store;");
+ 			}else{
+ 				double durationInSeconds = strategy.delete(file.getAbsolutePath());
+diff --git a/src/main/java/be/panako/strategy/panako/storage/PanakoStorageKV.java b/src/main/java/be/panako/strategy/panako/storage/PanakoStorageKV.java
+index 94760a5..d1d08d0 100644
+--- a/src/main/java/be/panako/strategy/panako/storage/PanakoStorageKV.java
++++ b/src/main/java/be/panako/strategy/panako/storage/PanakoStorageKV.java
+@@ -238,14 +238,14 @@ public class PanakoStorageKV implements PanakoStorage{
+ 
+ 	@Override
+ 	public void processDeleteQueue() {
+-		if (storeQueue.isEmpty())
++		if (deleteQueue.isEmpty())
+ 			return;
+ 		
+ 		long threadID = Thread.currentThread().getId();
+-		if(!storeQueue.containsKey(threadID))
++		if(!deleteQueue.containsKey(threadID))
+ 			return;
+ 		
+-		List<long[]> queue = storeQueue.get(threadID);
++		List<long[]> queue = deleteQueue.get(threadID);
+ 		
+ 		if (queue.isEmpty())
+ 			return;

@@ -1,6 +1,11 @@
 """podnoms-fingerprint's HTTP service, for podnoms-platform.
 
-    GET  /health                         -> {"ok": true}
+    GET  /health                         -> {"ok": true, "web": "<version>"}, the
+                                            browser fingerprinter's version (a
+                                            hash of its files), null without it
+    GET  /web/<file>                     -> the browser fingerprinter (web/dist):
+                                            worker.js and wasm/*, for the
+                                            platform to serve its page
     GET  /library                        -> {"tracks": 2576, "libraries": [...]}
     POST /identify {"path": "masters/<episode id>.mka"}
                                          -> {"tracks": [...], "seconds": 53.1}
@@ -13,13 +18,20 @@
     POST /prints {"path": "track-id/<upload id>.tar.gz", "name": "House"}
                                          -> 202 {"library": 3}, loading in the
                                             background; 422 {"error": ...} if
-                                            the file's no good
+                                            the file's no good. With "library":
+                                            3, added to that library instead.
+    POST /prints/known {"ids": [...]}    -> {"known": [...]}: which of up to
+                                            2000 track IDs the index has
+    DELETE /prints/<library id>          -> 202, its tracks no other library has
+                                            leaving the index in the background
+                                            (state "removing" meanwhile); 404
 
 Every request but /health needs `Authorization: Bearer <FINGERPRINT_SECRET>`.
 Paths are inside MEDIA_DIR (the platform's media folder, mounted read-only):
 an episode's master or MP3, or a prints file the platform staged. One
 identification runs at a time.
 """
+import hashlib
 import hmac
 import json
 import os
@@ -43,6 +55,37 @@ ALLOWED = re.compile(r"^(masters/[\w-]+\.mka|audio/[\w-]+\.mp3)$")
 # A prints file the platform staged for loading.
 PRINTS_ALLOWED = re.compile(r"^track-id/[\w-]+\.tar\.gz$")
 ENGINES = ("panako", "shazam")
+# The browser fingerprinter, built into the image (web/ in the repo).
+WEB_DIR = os.environ.get("WEB_DIR", "/app/web")
+WEB_TYPES = {".js": "text/javascript", ".mjs": "text/javascript", ".wasm": "application/wasm", ".map": "application/json"}
+MAX_KNOWN = 2000
+_web = {"key": None, "version": None}
+
+
+def web_files():
+    """The fingerprinter's files by their served name (wasm/decoder.wasm)."""
+    files = {}
+    for root, _, names in os.walk(WEB_DIR):
+        for name in names:
+            path = os.path.join(root, name)
+            files[os.path.relpath(path, WEB_DIR).replace(os.sep, "/")] = path
+    return files
+
+
+def web_version():
+    """A hash of the fingerprinter's files, worked out again when they change."""
+    files = web_files()
+    if not files:
+        return None
+    key = tuple(sorted((name, os.stat(path).st_mtime_ns, os.stat(path).st_size) for name, path in files.items()))
+    if _web["key"] != key:
+        digest = hashlib.sha256()
+        for name in sorted(files):
+            digest.update(name.encode() + b"\0")
+            with open(files[name], "rb") as f:
+                digest.update(f.read())
+        _web.update(key=key, version=digest.hexdigest()[:16])
+    return _web["version"]
 busy = threading.Lock()
 
 
@@ -57,12 +100,38 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/health":
-            return self.reply(200, {"ok": True})
+            return self.reply(200, {"ok": True, "web": web_version()})
+        if not self.authorised():
+            return self.reply(401, {"error": "unauthorised"})
         if self.path == "/library":
-            if not self.authorised():
-                return self.reply(401, {"error": "unauthorised"})
             return self.reply(200, catalog.summary())
+        if self.path.startswith("/web/"):
+            return self.send_web(self.path[len("/web/"):])
         self.reply(404, {"error": "not found"})
+
+    def send_web(self, name):
+        # Only the folder's own files, by name: nothing built from the path.
+        path = web_files().get(name)
+        if not path:
+            return self.reply(404, {"error": "not found"})
+        with open(path, "rb") as f:
+            data = f.read()
+        self.send_response(200)
+        self.send_header("Content-Type", WEB_TYPES.get(os.path.splitext(name)[1], "application/octet-stream"))
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_DELETE(self):
+        if not self.authorised():
+            return self.reply(401, {"error": "unauthorised"})
+        match = re.fullmatch(r"/prints/(\d{1,10})", self.path)
+        if not match:
+            return self.reply(404, {"error": "not found"})
+        if not prints.remove(int(match.group(1))):
+            return self.reply(404, {"error": "no such library"})
+        print(f"removing library {match.group(1)}", flush=True)
+        self.reply(202, {"removing": int(match.group(1))})
 
     def authorised(self):
         auth = self.headers.get("Authorization", "")
@@ -71,7 +140,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.authorised():
             return self.reply(401, {"error": "unauthorised"})
-        if self.path not in ("/identify", "/tune", "/prints"):
+        if self.path not in ("/identify", "/tune", "/prints", "/prints/known"):
             return self.reply(404, {"error": "not found"})
         try:
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
@@ -79,9 +148,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(400, {"error": "invalid JSON"})
         if not isinstance(body, dict):
             return self.reply(400, {"error": "invalid JSON"})
+        if self.path == "/prints/known":
+            ids = body.get("ids")
+            if not isinstance(ids, list) or len(ids) > MAX_KNOWN or not all(isinstance(i, int) and 0 < i < 2**31 for i in ids):
+                return self.reply(400, {"error": f"ids must be up to {MAX_KNOWN} track IDs"})
+            return self.reply(200, {"known": catalog.known(ids)})
         relative = body.get("path")
         if self.path == "/prints":
-            return self.load_prints(relative, body.get("name"))
+            return self.load_prints(relative, body.get("name"), body.get("library"))
         if not isinstance(relative, str) or not ALLOWED.match(relative):
             return self.reply(400, {"error": "path must be masters/<id>.mka or audio/<id>.mp3"})
         path = os.path.join(MEDIA_DIR, relative)
@@ -150,16 +224,18 @@ class Handler(BaseHTTPRequestHandler):
                 return send({"error": "panako failed", "detail": (error.stderr or "")[-500:]})
         send({"tracks": tracks, "seconds": round(time.monotonic() - started, 1)})
 
-    def load_prints(self, relative, name):
+    def load_prints(self, relative, name, library):
         if not isinstance(relative, str) or not PRINTS_ALLOWED.match(relative):
             return self.reply(400, {"error": "path must be track-id/<id>.tar.gz"})
         if not isinstance(name, str) or not name.strip() or len(name) > 200:
             return self.reply(400, {"error": "name must be a short description"})
+        if library is not None and (not isinstance(library, int) or library <= 0):
+            return self.reply(400, {"error": "library must be a library's ID"})
         path = os.path.join(MEDIA_DIR, relative)
         if not os.path.isfile(path):
             return self.reply(404, {"error": "no such file"})
         try:
-            library = prints.load(path, name.strip())
+            library = prints.load(path, name.strip(), library)
         except prints.PrintsError as error:
             return self.reply(422, {"error": str(error)})
         print(f"prints {relative} -> library {library}", flush=True)
@@ -171,6 +247,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def serve():
     catalog.fail_unfinished()
+    prints.resume_removals()
     print(f"podnoms-fingerprint listening on :{PORT}", flush=True)
     ThreadingHTTPServer(("", PORT), Handler).serve_forever()
 

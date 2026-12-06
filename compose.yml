@@ -21,6 +21,8 @@ services:
       - ./spike/work/dbs:/data/dbs
       # The service's code, so changes need only a restart while developing.
       - ./server:/app/server:ro
+      # The browser's fingerprinter as web/build.sh builds it.
+      - ./web/dist:/app/web:ro
       - ${LIBRARY_DIR:-./library}:/library:ro
       - ${PLATFORM_MEDIA_DIR:-../podnoms-platform/media}:/media:ro
     restart: unless-stopped
